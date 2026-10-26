@@ -14,7 +14,7 @@ There are four purchase options:
 
 | Option | Price |
 |--------|-------|
-| Per photo (if ordering individually) | $15 |
+| Per photo (if ordering individual photos) | $15 |
 | Video edit | $35 |
 | All photos | $75 |
 | All photos + video edit | $95 |
