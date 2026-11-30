@@ -25,15 +25,18 @@ input is compressed into a new sibling folder named <input>_compressed,
 mirroring the input's subfolder structure; a single file is compressed
 alongside itself as <name>_compress.mp4. Pass an output folder/file as a
 second argument to write there instead. A file is skipped if its
-corresponding output already exists. With --overwrite (mutually exclusive
+corresponding output already exists and is complete (ffprobe can read it
+and its duration matches the source's); an unreadable or short output, e.g.
+from an interrupted run, is re-encoded. With --overwrite (mutually exclusive
 with an output argument), each source file is replaced in place instead:
 encoded to a temp file next to it first, then swapped in once the encode
 succeeds.
 
-Files are processed one at a time, smallest first. HandBrakeCLI's own
-per-scan/per-title logging is suppressed (and only printed if an encode
-fails); only its live "Encoding: ..." progress line is shown (updated in
-place), preceded by the name of the file currently being encoded. Running
+Files are processed one at a time, smallest first, behind a live table of
+every file: the one encoding gets a progress bar, queued ones an estimated
+encode time, and the footer a total time remaining and finish time (see
+video_common.py). HandBrakeCLI's own logging is suppressed unless an encode
+fails. Ctrl-C stops the run and removes the partial output. Running
 multiple HandBrakeCLI jobs at once was tried and dropped: a single
 --encoder-preset slow x265 job already saturates every core, so concurrency
 only added contention, not throughput.
@@ -62,8 +65,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from video_common import (already_processed, discover_videos, print_file_list,
-                          require_tools, run_handbrake, swap_in)
+from video_common import (Job, already_processed, discover_videos, make_label,
+                          output_complete, require_tools, run_batch)
 
 DISK_WARN_PCT = 90
 DEFAULT_CRF = 20
@@ -135,32 +138,11 @@ def confirm_disk_space(output_folder: Path, jobs: list[tuple[Path, Path]]) -> No
         sys.exit(1)
 
 
-def compress(source: Path, dest: Path, crf: int, preset: str) -> bool:
-    cmd = ['HandBrakeCLI', '-i', str(source), '-o', str(dest),
-           '-f', 'av_mp4', '-e', 'x265_10bit',
-           '--encoder-preset', preset, '--encoder-profile', profile_for(get_pix_fmt(source)),
-           '-q', str(crf), '--color-range', 'full', '-E', 'copy', '--crop-mode', 'none']
-    return run_handbrake(cmd, dest)
-
-
-def process(source: Path, final_path: Path, crf: int, preset: str, overwrite: bool) -> bool:
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    working_path = source.with_name(f".{source.stem}.compressing.tmp{final_path.suffix}") \
-        if overwrite else final_path
-
-    print(f"=== {source.name} ===")
-    ok = compress(source, working_path, crf, preset)
-    if not ok:
-        print(f"  FAILED: {source.name}")
-        working_path.unlink(missing_ok=True)
-        return False
-
-    if overwrite:
-        swap_in(working_path, final_path, source)
-
-    size_mb = final_path.stat().st_size / 1_048_576
-    print(f"  Saved: {final_path.name}  ({size_mb:.0f} MB)")
-    return True
+def compress_cmd(source: Path, dest: Path, crf: int, preset: str) -> list[str]:
+    return ['HandBrakeCLI', '-i', str(source), '-o', str(dest),
+            '-f', 'av_mp4', '-e', 'x265_10bit',
+            '--encoder-preset', preset, '--encoder-profile', profile_for(get_pix_fmt(source)),
+            '-q', str(crf), '--color-range', 'full', '-E', 'copy', '--crop-mode', 'none']
 
 
 def run(input_path: Path, output: Path | None, crf: int, preset: str,
@@ -170,50 +152,40 @@ def run(input_path: Path, output: Path | None, crf: int, preset: str,
     # Only skip already-processed files when scanning a folder — a single
     # file passed explicitly is compressed regardless of its encoder tag.
     if input_path.is_file():
-        final_path = input_path.with_suffix('.mp4') if overwrite else output
-        if not overwrite:
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-        jobs_all = [(input_path, final_path, False)]
+        final_path = final_path_for(input_path, input_path.parent, None, True) if overwrite else output
+        candidates = [(input_path, final_path, False)]
+        root = input_path.parent
     else:
         if not overwrite:
             output.mkdir(parents=True, exist_ok=True)
         files = discover_videos(input_path)
-        print_file_list(files, input_path)
-        jobs_all = [(f, final_path_for(f, input_path, output, overwrite), True) for f in files]
+        print(f"Checking {len(files)} video file(s)…", flush=True)
+        candidates = [(f, final_path_for(f, input_path, output, overwrite), True) for f in files]
+        root = input_path
 
     jobs = []
-    skipped = 0
-    for video, final_path, check_processed in jobs_all:
+    for video, final_path, check_processed in candidates:
+        job = Job(video, final_path, make_label(video, root))
         if not force and not overwrite and final_path.exists():
-            print(f"SKIP (already compressed): {video.name}")
-            skipped += 1
-            continue
-        if not force and check_processed and already_processed(video):
-            print(f"SKIP (already processed — has encoder tag): {video.name}")
-            skipped += 1
-            continue
-        jobs.append((video, final_path))
+            if output_complete(final_path, video):
+                job.status, job.note = 'skipped', 'already compressed'
+            else:
+                job.note = 'replacing incomplete output'
+        elif not force and check_processed and already_processed(video):
+            job.status, job.note = 'skipped', 'already processed (has encoder tag)'
+        jobs.append(job)
 
-    if not jobs:
-        print("\nNothing to do.")
-        sys.exit(0)
-
-    if overwrite:
-        check_dir = input_path if input_path.is_dir() else input_path.parent
-    else:
-        check_dir = output if input_path.is_dir() else output.parent
-    confirm_disk_space(check_dir, jobs)
-
-    succeeded = failed = 0
-    for source, final_path in jobs:
-        if process(source, final_path, crf, preset, overwrite):
-            succeeded += 1
+    to_do = [(j.source, j.final_path) for j in jobs if j.status == 'queued']
+    if to_do:
+        if overwrite:
+            check_dir = input_path if input_path.is_dir() else input_path.parent
         else:
-            failed += 1
+            check_dir = output if input_path.is_dir() else output.parent
+        confirm_disk_space(check_dir, to_do)
 
-    print(f"\nDone: {succeeded} compressed, {failed} failed, {skipped} skipped.")
-    if failed:
-        sys.exit(1)
+    title = f"Compressing {len(jobs)} file(s) from {input_path} (smallest first)"
+    run_batch(title, jobs, lambda src, dest: compress_cmd(src, dest, crf, preset),
+              overwrite, tmp_tag='compressing', verb_past='compressed')
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -8,15 +8,18 @@ By default (no output argument), a folder input is denoised into a new
 sibling folder named <input>_denoised, mirroring the input's subfolder
 structure; a single file is denoised alongside itself as <name>_denoised<ext>.
 Pass an output folder/file as a second argument to write there instead. A
-file is skipped if its corresponding output already exists. With --overwrite
+file is skipped if its corresponding output already exists and is complete
+(ffprobe can read it and its duration matches the source's); an unreadable or
+short output, e.g. from an interrupted run, is re-encoded. With --overwrite
 (mutually exclusive with an output argument), each source file is replaced
 in place instead: encoded to a temp file next to it first, then swapped in
 once the encode succeeds.
 
-Files are processed one at a time, smallest first. HandBrakeCLI's own
-per-scan/per-title logging is suppressed; only its live "Encoding: ..."
-progress line is shown (updated in place), preceded by the name of the file
-currently being encoded.
+Files are processed one at a time, smallest first, behind a live table of
+every file: the one encoding gets a progress bar, queued ones an estimated
+encode time, and the footer a total time remaining and finish time (see
+video_common.py). HandBrakeCLI's own logging is suppressed unless an encode
+fails. Ctrl-C stops the run and removes the partial output.
 
 Usage: python3 denoise_videos.py <folder-or-file> [output_folder-or-file] [--quality Q] [--overwrite] [--force]
 
@@ -42,8 +45,8 @@ import re
 import sys
 from pathlib import Path
 
-from video_common import (already_processed, discover_videos, print_file_list,
-                          require_tools, run_handbrake, swap_in)
+from video_common import (Job, already_processed, discover_videos, make_label,
+                          output_complete, require_tools, run_batch)
 
 _GOPRO_PATTERNS = [
     re.compile(r'^G[HXS]\d{2}\d{4}\.mp4$', re.IGNORECASE),
@@ -85,33 +88,12 @@ def final_path_for(video: Path, input_folder: Path, output_folder: Path, overwri
     return output_folder / video.relative_to(input_folder).with_suffix(ext)
 
 
-def denoise(source: Path, dest: Path, quality: float) -> bool:
-    cmd = ['HandBrakeCLI', '-i', str(source), '-o', str(dest),
-           '-f', FORMAT_BY_EXT.get(dest.suffix.lower(), 'av_mp4'),
-           f'--hqdn3d={HQDN3D}',
-           '-e', 'x265_10bit', '--encoder-preset', 'slow', '--encoder-profile', 'main422-10',
-           '-q', str(quality), '--color-range', 'full', '-E', 'copy', '--crop-mode', 'none']
-    return run_handbrake(cmd, dest)
-
-
-def process(source: Path, final_path: Path, quality: float, overwrite: bool) -> bool:
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    working_path = source.with_name(f".{source.stem}.denoising.tmp{final_path.suffix}") \
-        if overwrite else final_path
-
-    print(f"=== {source.name} ===")
-    ok = denoise(source, working_path, quality)
-    if not ok:
-        print(f"  FAILED: {source.name}")
-        working_path.unlink(missing_ok=True)
-        return False
-
-    if overwrite:
-        swap_in(working_path, final_path, source)
-
-    size_mb = final_path.stat().st_size / 1_048_576
-    print(f"  Saved: {final_path.name}  ({size_mb:.0f} MB)")
-    return True
+def denoise_cmd(source: Path, dest: Path, quality: float) -> list[str]:
+    return ['HandBrakeCLI', '-i', str(source), '-o', str(dest),
+            '-f', FORMAT_BY_EXT.get(dest.suffix.lower(), 'av_mp4'),
+            f'--hqdn3d={HQDN3D}',
+            '-e', 'x265_10bit', '--encoder-preset', 'slow', '--encoder-profile', 'main422-10',
+            '-q', str(quality), '--color-range', 'full', '-E', 'copy', '--crop-mode', 'none']
 
 
 def run(input_path: Path, output: Path | None, quality: float, overwrite: bool, force: bool) -> None:
@@ -121,38 +103,33 @@ def run(input_path: Path, output: Path | None, quality: float, overwrite: bool, 
     # file passed explicitly is denoised regardless of its encoder tag.
     if input_path.is_file():
         final_path = final_path_for(input_path, input_path.parent, output, overwrite)
-        if not overwrite:
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-        jobs = [(input_path, final_path, False)]
+        candidates = [(input_path, final_path, False)]
+        root = input_path.parent
     else:
         if not overwrite:
             output.mkdir(parents=True, exist_ok=True)
         files = discover_videos(input_path, exclude_suffix='_denoised')
-        print_file_list(files, input_path)
-        jobs = [(f, final_path_for(f, input_path, output, overwrite), True) for f in files]
+        print(f"Checking {len(files)} video file(s)…", flush=True)
+        candidates = [(f, final_path_for(f, input_path, output, overwrite), True) for f in files]
+        root = input_path
 
-    succeeded = failed = skipped = 0
-    for source, final_path, check_processed in jobs:
+    jobs = []
+    for source, final_path, check_processed in candidates:
+        job = Job(source, final_path, make_label(source, root))
         if not force and is_gopro(source):
-            print(f"SKIP (GoPro footage, not denoised): {source.name}")
-            skipped += 1
-            continue
-        if not force and not overwrite and final_path.exists():
-            print(f"SKIP (already denoised): {source.name}")
-            skipped += 1
-            continue
-        if not force and check_processed and already_processed(source):
-            print(f"SKIP (already processed — has encoder tag): {source.name}")
-            skipped += 1
-            continue
-        if process(source, final_path, quality, overwrite):
-            succeeded += 1
-        else:
-            failed += 1
+            job.status, job.note = 'skipped', 'GoPro footage, not denoised'
+        elif not force and not overwrite and final_path.exists():
+            if output_complete(final_path, source):
+                job.status, job.note = 'skipped', 'already denoised'
+            else:
+                job.note = 'replacing incomplete output'
+        elif not force and check_processed and already_processed(source):
+            job.status, job.note = 'skipped', 'already processed (has encoder tag)'
+        jobs.append(job)
 
-    print(f"\nDone: {succeeded} denoised, {failed} failed, {skipped} skipped.")
-    if failed:
-        sys.exit(1)
+    title = f"Denoising {len(jobs)} file(s) from {input_path} (smallest first)"
+    run_batch(title, jobs, lambda src, dest: denoise_cmd(src, dest, quality),
+              overwrite, tmp_tag='denoising', verb_past='denoised')
 
 
 def build_parser() -> argparse.ArgumentParser:
