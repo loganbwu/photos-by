@@ -526,12 +526,19 @@ def main():
             with open(cname_path, 'r') as f:
                 domain = f.read().strip()
         
-        for folder_name in client_folders:
+        # Sort by local path within the staging directory so nested albums
+        # (e.g. `event/person01`) are grouped by their parent subfolder, even
+        # though the URL only uses the leaf folder name.
+        from urllib.parse import quote
+        rel_paths = {
+            name: os.path.relpath(path, LOCAL_STAGING_DIR).replace(os.sep, '/')
+            for name, path in galleries.items()
+        }
+        for folder_name in sorted(client_folders, key=lambda n: rel_paths[n].lower()):
             # URL encode the folder name to handle special characters, although GCS folders are lowercase
-            from urllib.parse import quote
             encoded_folder = quote(folder_name.lower())
             gallery_url = f"https://{domain}/albums/?album={encoded_folder}"
-            print(f"  > {folder_name}: {gallery_url}")
+            print(f"  > {rel_paths[folder_name]}: {gallery_url}")
         print("----------------------------")
         
         print("\nAll synchronizations completed successfully.")
