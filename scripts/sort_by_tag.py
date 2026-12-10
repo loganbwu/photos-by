@@ -44,6 +44,34 @@ def get_tags(path: Path) -> list[str]:
     return sorted(tags)
 
 
+def print_extension_table(folder: Path) -> None:
+    """Print counts of files per tag subfolder (rows) by lower-case extension (columns)."""
+    counts: dict[str, dict[str, int]] = {}
+    for sub in sorted(p for p in folder.iterdir() if p.is_dir() and TAG_PATTERN.match(p.name)):
+        row = counts.setdefault(sub.name, {})
+        for f in sub.iterdir():
+            if f.is_file() and not f.name.startswith('.'):
+                ext = f.suffix.lower().lstrip('.') or '(none)'
+                row[ext] = row.get(ext, 0) + 1
+    if not counts:
+        return
+
+    exts = sorted({e for row in counts.values() for e in row})
+    header = ['Subfolder'] + exts
+    rows = [[name] + [str(row.get(e, '')) for e in exts] for name, row in counts.items()]
+    widths = [max(len(r[i]) for r in [header] + rows) for i in range(len(header))]
+
+    def fmt(cells):
+        return '  '.join(c.ljust(w) if i == 0 else c.rjust(w)
+                         for i, (c, w) in enumerate(zip(cells, widths)))
+
+    print()
+    print(fmt(header))
+    print('  '.join('-' * w for w in widths))
+    for r in rows:
+        print(fmt(r))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -84,6 +112,7 @@ def main():
             moved += 1
 
     print(f"\nDone: {moved} moved, {skipped_none} skipped (no tag), {skipped_multi} skipped (multiple tags).")
+    print_extension_table(folder)
 
 
 if __name__ == "__main__":
